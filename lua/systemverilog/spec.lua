@@ -1,6 +1,8 @@
 return function(U)
   local S = U.SECTION
   local MAX_PORTS_PER_DIR = 12
+  local MAX_SIGNALS = 24
+  local MAX_ALWAYS = 20
 
   local function text(node, src)
     return U.get_text(node, src)
@@ -121,6 +123,31 @@ return function(U)
     return table.concat(lines, "\n")
   end
 
+  local function format_signals(sigs)
+    if not sigs.start_line or #sigs.names == 0 then return nil end
+    local shown = {}
+    local limit = math.min(#sigs.names, MAX_SIGNALS)
+    for i = 1, limit do shown[i] = sigs.names[i] end
+    local line = "  " .. table.concat(shown, ", ")
+    if #sigs.names > MAX_SIGNALS then
+      line = line .. ", ... (+" .. (#sigs.names - MAX_SIGNALS) .. " more)"
+    end
+    return "signals: " .. U.format_range(sigs.start_line, sigs.end_line) .. "\n" .. line
+  end
+
+  local function format_always(blocks)
+    if #blocks == 0 then return nil end
+    local lines = { "always:" }
+    local limit = math.min(#blocks, MAX_ALWAYS)
+    for i = 1, limit do
+      table.insert(lines, "  " .. blocks[i])
+    end
+    if #blocks > MAX_ALWAYS then
+      table.insert(lines, "  ... (+" .. (#blocks - MAX_ALWAYS) .. " more)")
+    end
+    return table.concat(lines, "\n")
+  end
+
   local function add_param_assignments(node, src, entries)
     for i = 0, node:named_child_count() - 1 do
       local c = node:named_child(i)
@@ -151,6 +178,16 @@ return function(U)
   local function extract(source, root, _parser)
     local entries = {}
     local ports = { by_dir = {} }
+    local signals = { names = {} }
+    local always_blocks = {}
+
+    local function add_signal(node, name)
+      if not name then return end
+      local s, e = U.line_start(node), U.line_end(node)
+      if not signals.start_line or s < signals.start_line then signals.start_line = s end
+      if not signals.end_line or e > signals.end_line then signals.end_line = e end
+      table.insert(signals.names, name)
+    end
 
     local function walk(node, container)
       local t = node:type()
@@ -400,6 +437,36 @@ return function(U)
         local name = field_text(node, "name", source)
         if name then table.insert(entries, U.new_entry(S.Function, node, name)) end
         return
+
+      elseif t == "always_construct" then
+        local raw = text(node, source)
+        local first_line = raw:match("^[^\r\n]+") or "always"
+        first_line = U.compact_ws(first_line:gsub("%s+begin.*$", ""))
+        first_line = U.truncate(first_line, 60)
+        table.insert(always_blocks, first_line .. " " .. U.format_range(U.line_start(node), U.line_end(node)))
+        return
+
+      elseif t == "net_declaration" then
+        local ln = U.find_child(node, "list_of_net_decl_assignments")
+        if ln then
+          for i = 0, ln:named_child_count() - 1 do
+            local nda = ln:named_child(i)
+            local id = field_text(nda, "name", source) or first_id(nda, source)
+            add_signal(nda, id)
+          end
+        end
+        return
+
+      elseif t == "data_declaration" and not container then
+        local lv = U.find_child(node, "list_of_variable_decl_assignments")
+        if lv then
+          for i = 0, lv:named_child_count() - 1 do
+            local vda = lv:named_child(i)
+            local id = field_text(vda, "name", source) or first_id(vda, source)
+            add_signal(vda, id)
+          end
+          return
+        end
       end
 
       for i = 0, node:named_child_count() - 1 do
@@ -410,17 +477,31 @@ return function(U)
     walk(root, nil)
 
     local skeleton = U.format_skeleton(entries, nil, nil, "::")
+    local extra_head = {}
     local port_block = format_ports(ports)
-    if port_block then
+    if port_block then table.insert(extra_head, port_block) end
+    local sig_block = format_signals(signals)
+    if sig_block then table.insert(extra_head, sig_block) end
+    local always_block = format_always(always_blocks)
+
+    if #extra_head > 0 then
+      local head_str = table.concat(extra_head, "\n\n")
       if skeleton and #skeleton > 0 then
         local mod_end = skeleton:find("\n\n")
         if skeleton:sub(1, 4) == "mod:" and mod_end then
-          skeleton = skeleton:sub(1, mod_end + 1) .. port_block .. "\n\n" .. skeleton:sub(mod_end + 2)
+          skeleton = skeleton:sub(1, mod_end + 1) .. head_str .. "\n\n" .. skeleton:sub(mod_end + 2)
         else
-          skeleton = port_block .. "\n\n" .. skeleton
+          skeleton = head_str .. "\n\n" .. skeleton
         end
       else
-        skeleton = port_block
+        skeleton = head_str
+      end
+    end
+    if always_block then
+      if skeleton and #skeleton > 0 then
+        skeleton = skeleton .. "\n\n" .. always_block
+      else
+        skeleton = always_block
       end
     end
     return skeleton
