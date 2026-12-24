@@ -5,6 +5,24 @@ return function(U)
   local MAX_ALWAYS = 20
   local MAX_ALWAYS_LHS = 6
 
+  local function text(node, src)
+    return U.get_text(node, src)
+  end
+
+  local function first_id(node, src)
+    if not node then return nil end
+    local nt = node:type()
+    if nt == "simple_identifier" or nt == "escaped_identifier" then
+      return text(node, src)
+    end
+    for i = 0, node:named_child_count() - 1 do
+      local c = node:named_child(i)
+      local id = first_id(c, src)
+      if id then return id end
+    end
+    return nil
+  end
+
   local function collect_always_lhs(node, src)
     local seen = {}
     local list = {}
@@ -33,24 +51,6 @@ return function(U)
       res = res .. ", ... (+" .. (#list - MAX_ALWAYS_LHS) .. " more)"
     end
     return res
-  end
-
-  local function text(node, src)
-    return U.get_text(node, src)
-  end
-
-  local function first_id(node, src)
-    if not node then return nil end
-    local nt = node:type()
-    if nt == "simple_identifier" or nt == "escaped_identifier" then
-      return text(node, src)
-    end
-    for i = 0, node:named_child_count() - 1 do
-      local c = node:named_child(i)
-      local id = first_id(c, src)
-      if id then return id end
-    end
-    return nil
   end
 
   local function field_text(node, name, src)
