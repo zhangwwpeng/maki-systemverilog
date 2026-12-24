@@ -8,7 +8,8 @@ return function(U)
 
   local function first_id(node, src)
     if not node then return nil end
-    if node:type() == "simple_identifier" then
+    local nt = node:type()
+    if nt == "simple_identifier" or nt == "escaped_identifier" then
       return text(node, src)
     end
     for i = 0, node:named_child_count() - 1 do
@@ -38,14 +39,16 @@ return function(U)
     for i = 0, port_list:named_child_count() - 1 do
       local item = port_list:named_child(i)
       if item:type() == "ansi_port_declaration" then
-        local dir_node = nil
-        for j = 0, item:named_child_count() - 1 do
-          local sub = item:named_child(j)
-          local st = sub:type()
-          if st == "variable_port_header" or st == "net_port_header" or st == "interface_port_header" then
-            dir_node = U.find_child(sub, "port_direction")
-            if not dir_node and st == "interface_port_header" then
-              cur_dir = "interface"
+        local dir_node = U.find_child(item, "port_direction")
+        if not dir_node then
+          for j = 0, item:named_child_count() - 1 do
+            local sub = item:named_child(j)
+            local st = sub:type()
+            if st == "variable_port_header" or st == "net_port_header" or st == "interface_port_header" then
+              dir_node = U.find_child(sub, "port_direction")
+              if not dir_node and st == "interface_port_header" then
+                cur_dir = "interface"
+              end
             end
           end
         end
@@ -73,14 +76,24 @@ return function(U)
       elseif ct == "output_declaration" then dir = "output"
       elseif ct == "inout_declaration" then dir = "inout"
       elseif ct == "ref_declaration" then dir = "ref"
+      elseif ct == "interface_port_declaration" then dir = "interface"
       end
       if dir then
-        local list = U.find_child(c, "list_of_port_identifiers") or U.find_child(c, "list_of_variable_identifiers")
+        local list = U.find_child(c, "list_of_port_identifiers")
+          or U.find_child(c, "list_of_variable_port_identifiers")
+          or U.find_child(c, "list_of_variable_identifiers")
+          or U.find_child(c, "list_of_interface_identifiers")
         if list then
           ports.by_dir[dir] = ports.by_dir[dir] or {}
           for j = 0, list:named_child_count() - 1 do
-            local id = first_id(list:named_child(j), src)
-            if id then table.insert(ports.by_dir[dir], id) end
+            local child = list:named_child(j)
+            local ch_t = child:type()
+            if ch_t == "simple_identifier" or ch_t == "escaped_identifier" then
+              table.insert(ports.by_dir[dir], text(child, src))
+            elseif ch_t ~= "unpacked_dimension" and ch_t ~= "constant_expression" then
+              local id = field_text(child, "name", src) or first_id(child, src)
+              if id then table.insert(ports.by_dir[dir], id) end
+            end
           end
         end
       end
@@ -321,7 +334,16 @@ return function(U)
         return
 
       elseif t == "parameter_port_list" or t == "parameter_port_declaration" then
-        add_param_assignments(node, source, entries)
+        local lpa = U.find_child(node, "list_of_param_assignments")
+        if lpa then
+          for j = 0, lpa:named_child_count() - 1 do
+            local pa = lpa:named_child(j)
+            if pa:type() == "param_assignment" then
+              local id = first_id(pa, source)
+              if id then table.insert(entries, U.new_entry(S.Constant, pa, id)) end
+            end
+          end
+        end
         -- also descend into parameter_port_declaration children
 
       elseif t == "module_instantiation" then
