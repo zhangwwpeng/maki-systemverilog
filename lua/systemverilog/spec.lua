@@ -3,6 +3,37 @@ return function(U)
   local MAX_PORTS_PER_DIR = 12
   local MAX_SIGNALS = 24
   local MAX_ALWAYS = 20
+  local MAX_ALWAYS_LHS = 6
+
+  local function collect_always_lhs(node, src)
+    local seen = {}
+    local list = {}
+    local function visit(n)
+      local nt = n:type()
+      if nt == "nonblocking_assignment" or nt == "operator_assignment" then
+        local lhs = n:named_child(0)
+        local id = first_id(lhs, src)
+        if id and not seen[id] then
+          seen[id] = true
+          table.insert(list, id)
+        end
+        return
+      end
+      for i = 0, n:named_child_count() - 1 do
+        visit(n:named_child(i))
+      end
+    end
+    visit(node)
+    if #list == 0 then return nil end
+    local shown = {}
+    local limit = math.min(#list, MAX_ALWAYS_LHS)
+    for i = 1, limit do shown[i] = list[i] end
+    local res = table.concat(shown, ", ")
+    if #list > MAX_ALWAYS_LHS then
+      res = res .. ", ... (+" .. (#list - MAX_ALWAYS_LHS) .. " more)"
+    end
+    return res
+  end
 
   local function text(node, src)
     return U.get_text(node, src)
@@ -442,8 +473,11 @@ return function(U)
         local raw = text(node, source)
         local first_line = raw:match("^[^\r\n]+") or "always"
         first_line = U.compact_ws(first_line:gsub("%s+begin.*$", ""))
-        first_line = U.truncate(first_line, 60)
-        table.insert(always_blocks, first_line .. " " .. U.format_range(U.line_start(node), U.line_end(node)))
+        first_line = U.truncate(first_line, 50)
+        local lhs = collect_always_lhs(node, source)
+        local entry = first_line .. " " .. U.format_range(U.line_start(node), U.line_end(node))
+        if lhs then entry = entry .. " -> " .. lhs end
+        table.insert(always_blocks, entry)
         return
 
       elseif t == "net_declaration" then
