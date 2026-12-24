@@ -18,9 +18,12 @@ return function(_U)
       conditional_generate_construct = true,
       if_generate_construct = true,
       case_generate_construct = true,
+      case_generate_item = true,
       loop_generate_construct = true,
       class_declaration = true,
       class_item = true,
+      interface_class_declaration = true,
+      interface_class_item = true,
       interface_declaration = true,
       interface_item = true,
       interface_ansi_header = true,
@@ -28,6 +31,11 @@ return function(_U)
       program_declaration = true,
       program_ansi_header = true,
       program_nonansi_header = true,
+      bind_directive = true,
+      dpi_import_export = true,
+      dpi_function_proto = true,
+      dpi_task_proto = true,
+      extern_tf_declaration = true,
     },
     query = [[
       (include_compiler_directive (quoted_string (quoted_string_item) @path)) @import
@@ -63,6 +71,8 @@ return function(_U)
 
       (type_declaration type_name: (simple_identifier) @name) @definition.type
       (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name))) @definition.type
+      (local_parameter_declaration (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name)))) @definition.type
+      (parameter_declaration (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name)))) @definition.type
       (covergroup_declaration name: (simple_identifier) @name) @definition.type
 
       (local_parameter_declaration (list_of_param_assignments (param_assignment (simple_identifier) @name))) @definition.constant
@@ -77,6 +87,8 @@ return function(_U)
       (function_declaration (function_body_declaration name: (simple_identifier) @name)) @definition.function
       (task_declaration (task_body_declaration (class_scope) @context name: (simple_identifier) @name)) @definition.function
       (task_declaration (task_body_declaration name: (simple_identifier) @name)) @definition.function
+      (function_prototype name: (simple_identifier) @name) @definition.function
+      (task_prototype name: (simple_identifier) @name) @definition.function
       (property_declaration name: (simple_identifier) @name) @definition.function
       (sequence_declaration name: (simple_identifier) @name) @definition.function
     ]],
