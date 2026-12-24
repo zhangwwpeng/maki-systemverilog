@@ -1,96 +1,412 @@
-return function(_U)
+return function(U)
+  local S = U.SECTION
+  local MAX_PORTS_PER_DIR = 12
+
+  local function text(node, src)
+    return U.get_text(node, src)
+  end
+
+  local function first_id(node, src)
+    if not node then return nil end
+    if node:type() == "simple_identifier" then
+      return text(node, src)
+    end
+    for i = 0, node:named_child_count() - 1 do
+      local c = node:named_child(i)
+      local id = first_id(c, src)
+      if id then return id end
+    end
+    return nil
+  end
+
+  local function field_text(node, name, src)
+    local f = node:field(name)
+    if f and f[1] then
+      return text(f[1], src)
+    end
+    return nil
+  end
+
+  local function collect_ports(header, src, ports)
+    local port_list = U.find_child(header, "list_of_port_declarations")
+    if not port_list then return end
+    local s, e = U.line_start(port_list), U.line_end(port_list)
+    if not ports.start_line or s < ports.start_line then ports.start_line = s end
+    if not ports.end_line or e > ports.end_line then ports.end_line = e end
+
+    local cur_dir = "port"
+    for i = 0, port_list:named_child_count() - 1 do
+      local item = port_list:named_child(i)
+      if item:type() == "ansi_port_declaration" then
+        local dir_node = nil
+        for j = 0, item:named_child_count() - 1 do
+          local sub = item:named_child(j)
+          local st = sub:type()
+          if st == "variable_port_header" or st == "net_port_header" or st == "interface_port_header" then
+            dir_node = U.find_child(sub, "port_direction")
+            if not dir_node and st == "interface_port_header" then
+              cur_dir = "interface"
+            end
+          end
+        end
+        if dir_node then
+          cur_dir = text(dir_node, src)
+        end
+        local pname = field_text(item, "port_name", src) or first_id(item, src)
+        if pname then
+          ports.by_dir[cur_dir] = ports.by_dir[cur_dir] or {}
+          table.insert(ports.by_dir[cur_dir], pname)
+        end
+      end
+    end
+  end
+
+  local function collect_nonansi_port(node, src, ports)
+    local s, e = U.line_start(node), U.line_end(node)
+    if not ports.start_line or s < ports.start_line then ports.start_line = s end
+    if not ports.end_line or e > ports.end_line then ports.end_line = e end
+    for i = 0, node:named_child_count() - 1 do
+      local c = node:named_child(i)
+      local ct = c:type()
+      local dir = nil
+      if ct == "input_declaration" then dir = "input"
+      elseif ct == "output_declaration" then dir = "output"
+      elseif ct == "inout_declaration" then dir = "inout"
+      elseif ct == "ref_declaration" then dir = "ref"
+      end
+      if dir then
+        local list = U.find_child(c, "list_of_port_identifiers") or U.find_child(c, "list_of_variable_identifiers")
+        if list then
+          ports.by_dir[dir] = ports.by_dir[dir] or {}
+          for j = 0, list:named_child_count() - 1 do
+            local id = first_id(list:named_child(j), src)
+            if id then table.insert(ports.by_dir[dir], id) end
+          end
+        end
+      end
+    end
+  end
+
+  local function format_ports(ports)
+    if not ports.start_line then return nil end
+    local order = { "input", "output", "inout", "ref", "interface", "port" }
+    local lines = { "ports: " .. U.format_range(ports.start_line, ports.end_line) }
+    for _, dir in ipairs(order) do
+      local list = ports.by_dir[dir]
+      if list and #list > 0 then
+        local shown = {}
+        local limit = math.min(#list, MAX_PORTS_PER_DIR)
+        for i = 1, limit do shown[i] = list[i] end
+        local line = "  " .. dir .. " " .. table.concat(shown, ", ")
+        if #list > MAX_PORTS_PER_DIR then
+          line = line .. ", ... (+" .. (#list - MAX_PORTS_PER_DIR) .. " more)"
+        end
+        table.insert(lines, line)
+      end
+    end
+    if #lines == 1 then return nil end
+    return table.concat(lines, "\n")
+  end
+
+  local function add_param_assignments(node, src, entries)
+    for i = 0, node:named_child_count() - 1 do
+      local c = node:named_child(i)
+      local ct = c:type()
+      if ct == "list_of_param_assignments" then
+        for j = 0, c:named_child_count() - 1 do
+          local pa = c:named_child(j)
+          if pa:type() == "param_assignment" then
+            local id = first_id(pa, src)
+            if id then table.insert(entries, U.new_entry(S.Constant, pa, id)) end
+          end
+        end
+      elseif ct == "type_parameter_declaration" then
+        local lta = U.find_child(c, "list_of_type_assignments")
+        if lta then
+          for j = 0, lta:named_child_count() - 1 do
+            local ta = lta:named_child(j)
+            if ta:type() == "type_assignment" then
+              local id = first_id(ta, src)
+              if id then table.insert(entries, U.new_entry(S.Type, ta, id)) end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local function extract(source, root, _parser)
+    local entries = {}
+    local ports = { by_dir = {} }
+
+    local function walk(node, container)
+      local t = node:type()
+
+      if t == "include_compiler_directive" then
+        local qs = U.find_child(node, "quoted_string")
+        local sl = U.find_child(node, "system_lib_string")
+        local p = nil
+        if qs then
+          local item = U.find_child(qs, "quoted_string_item")
+          p = item and text(item, source) or text(qs, source)
+        elseif sl then
+          p = text(sl, source)
+        end
+        if p then
+          table.insert(entries, U.new_import_entry(node, { { p } }, nil))
+        end
+        return
+
+      elseif t == "package_import_declaration" then
+        local paths = {}
+        for i = 0, node:named_child_count() - 1 do
+          local c = node:named_child(i)
+          if c:type() == "package_import_item" then
+            table.insert(paths, { text(c, source) })
+          end
+        end
+        if #paths > 0 then
+          table.insert(entries, U.new_import_entry(node, paths, nil))
+        end
+        return
+
+      elseif t == "text_macro_definition" then
+        local mn = U.find_child(node, "text_macro_name")
+        local id = first_id(mn, source)
+        if id then table.insert(entries, U.new_entry(S.Macro, node, id)) end
+        return
+
+      elseif t == "package_declaration" then
+        local name = field_text(node, "name", source)
+        if name then table.insert(entries, U.new_entry(S.Module, node, name)) end
+
+      elseif t == "module_declaration" or t == "program_declaration" then
+        local hdr = U.find_child(node, "module_ansi_header")
+          or U.find_child(node, "module_nonansi_header")
+          or U.find_child(node, "program_ansi_header")
+          or U.find_child(node, "program_nonansi_header")
+        if hdr then
+          local name = field_text(hdr, "name", source)
+          if name then table.insert(entries, U.new_entry(S.Module, node, name)) end
+          collect_ports(hdr, source, ports)
+        end
+
+      elseif t == "port_declaration" then
+        collect_nonansi_port(node, source, ports)
+        return
+
+      elseif t == "interface_declaration" then
+        local hdr = U.find_child(node, "interface_ansi_header") or U.find_child(node, "interface_nonansi_header")
+        local name = hdr and field_text(hdr, "name", source)
+        local entry = name and U.new_entry(S.Trait, node, name) or nil
+        if entry then table.insert(entries, entry) end
+        if hdr then collect_ports(hdr, source, ports) end
+        for i = 0, node:named_child_count() - 1 do
+          walk(node:named_child(i), entry)
+        end
+        return
+
+      elseif t == "interface_class_declaration" then
+        local name = field_text(node, "name", source)
+        local entry = name and U.new_entry(S.Trait, node, name) or nil
+        if entry then table.insert(entries, entry) end
+        for i = 0, node:named_child_count() - 1 do
+          walk(node:named_child(i), entry)
+        end
+        return
+
+      elseif t == "class_declaration" then
+        local name = field_text(node, "name", source)
+        local base = U.find_child(node, "class_type")
+        local label = name
+        if label and base then
+          label = label .. " " .. U.truncate(U.compact_ws(text(base, source)), 60)
+        end
+        local entry = label and U.new_entry(S.Class, node, label) or nil
+        if entry then table.insert(entries, entry) end
+        for i = 0, node:named_child_count() - 1 do
+          walk(node:named_child(i), entry)
+        end
+        return
+
+      elseif t == "modport_declaration" and container then
+        for i = 0, node:named_child_count() - 1 do
+          local mi = node:named_child(i)
+          if mi:type() == "modport_item" then
+            local id = first_id(mi, source)
+            if id then table.insert(container.children, id) end
+          end
+        end
+        return
+
+      elseif t == "clocking_declaration" and container then
+        local name = field_text(node, "name", source)
+        if name then table.insert(container.children, name) end
+        return
+
+      elseif t == "class_property" and container then
+        local dd = U.find_child(node, "data_declaration")
+        if dd then
+          local td = U.find_child(dd, "type_declaration")
+          if td then
+            local tn = field_text(td, "type_name", source)
+            if tn then table.insert(entries, U.new_entry(S.Type, td, tn)) end
+          else
+            local lv = U.find_child(dd, "list_of_variable_decl_assignments")
+            if lv then
+              for i = 0, lv:named_child_count() - 1 do
+                local vda = lv:named_child(i)
+                local vn = field_text(vda, "name", source) or first_id(vda, source)
+                if vn then table.insert(container.children, vn) end
+              end
+            end
+          end
+        end
+        return
+
+      elseif t == "constraint_declaration" and container then
+        local id = first_id(node, source)
+        if id then table.insert(container.children, id) end
+        return
+
+      elseif t == "covergroup_declaration" then
+        local name = field_text(node, "name", source)
+        if name then
+          if container then
+            table.insert(container.children, name)
+          else
+            table.insert(entries, U.new_entry(S.Type, node, name))
+          end
+        end
+        return
+
+      elseif t == "class_method" and container then
+        for i = 0, node:named_child_count() - 1 do
+          local c = node:named_child(i)
+          local ct = c:type()
+          if ct == "class_constructor_declaration" or ct == "class_constructor_prototype" then
+            table.insert(container.children, U.ranged("new", U.format_range(U.line_start(c), U.line_end(c))))
+          elseif ct == "function_declaration" then
+            local fb = U.find_child(c, "function_body_declaration")
+            local fn = fb and field_text(fb, "name", source)
+            if fn then table.insert(container.children, U.ranged(fn, U.format_range(U.line_start(c), U.line_end(c)))) end
+          elseif ct == "task_declaration" then
+            local tb = U.find_child(c, "task_body_declaration")
+            local tn = tb and field_text(tb, "name", source)
+            if tn then table.insert(container.children, U.ranged(tn, U.format_range(U.line_start(c), U.line_end(c)))) end
+          elseif ct == "function_prototype" or ct == "task_prototype" then
+            local pn = field_text(c, "name", source)
+            if pn then table.insert(container.children, U.ranged(pn, U.format_range(U.line_start(c), U.line_end(c)))) end
+          end
+        end
+        return
+
+      elseif t == "type_declaration" then
+        local tn = field_text(node, "type_name", source)
+        if tn then table.insert(entries, U.new_entry(S.Type, node, tn)) end
+        return
+
+      elseif t == "type_parameter_declaration" then
+        local lta = U.find_child(node, "list_of_type_assignments")
+        if lta then
+          for i = 0, lta:named_child_count() - 1 do
+            local id = first_id(lta:named_child(i), source)
+            if id then table.insert(entries, U.new_entry(S.Type, lta:named_child(i), id)) end
+          end
+        end
+        return
+
+      elseif t == "local_parameter_declaration" or t == "parameter_declaration" then
+        add_param_assignments(node, source, entries)
+        return
+
+      elseif t == "parameter_port_list" or t == "parameter_port_declaration" then
+        add_param_assignments(node, source, entries)
+        -- also descend into parameter_port_declaration children
+
+      elseif t == "module_instantiation" then
+        local itype = field_text(node, "instance_type", source)
+        if itype then
+          for i = 0, node:named_child_count() - 1 do
+            local hi = node:named_child(i)
+            if hi:type() == "hierarchical_instance" then
+              local noi = U.find_child(hi, "name_of_instance")
+              local iname = first_id(noi, source)
+              if iname then
+                table.insert(entries, U.new_entry(S.Impl, node, itype .. " " .. iname))
+              end
+            end
+          end
+        end
+        return
+
+      elseif t == "class_constructor_declaration" then
+        local cs = U.find_child(node, "class_scope")
+        if cs then
+          table.insert(entries, U.new_entry(S.Function, node, text(cs, source) .. "new"))
+        end
+        return
+
+      elseif t == "function_declaration" then
+        local fb = U.find_child(node, "function_body_declaration")
+        if fb then
+          local fn = field_text(fb, "name", source)
+          local cs = U.find_child(fb, "class_scope")
+          if fn then
+            table.insert(entries, U.new_entry(S.Function, node, (cs and text(cs, source) or "") .. fn))
+          end
+        end
+        return
+
+      elseif t == "task_declaration" then
+        local tb = U.find_child(node, "task_body_declaration")
+        if tb then
+          local tn = field_text(tb, "name", source)
+          local cs = U.find_child(tb, "class_scope")
+          if tn then
+            table.insert(entries, U.new_entry(S.Function, node, (cs and text(cs, source) or "") .. tn))
+          end
+        end
+        return
+
+      elseif t == "function_prototype" or t == "task_prototype" then
+        local pn = field_text(node, "name", source)
+        if pn then table.insert(entries, U.new_entry(S.Function, node, pn)) end
+        return
+
+      elseif t == "property_declaration" or t == "sequence_declaration" then
+        local name = field_text(node, "name", source)
+        if name then table.insert(entries, U.new_entry(S.Function, node, name)) end
+        return
+      end
+
+      for i = 0, node:named_child_count() - 1 do
+        walk(node:named_child(i), container)
+      end
+    end
+
+    walk(root, nil)
+
+    local skeleton = U.format_skeleton(entries, nil, nil, "::")
+    local port_block = format_ports(ports)
+    if port_block then
+      if skeleton and #skeleton > 0 then
+        local mod_end = skeleton:find("\n\n")
+        if skeleton:sub(1, 4) == "mod:" and mod_end then
+          skeleton = skeleton:sub(1, mod_end + 1) .. port_block .. "\n\n" .. skeleton:sub(mod_end + 2)
+        else
+          skeleton = port_block .. "\n\n" .. skeleton
+        end
+      else
+        skeleton = port_block
+      end
+    end
+    return skeleton
+  end
+
   return {
     version = 1,
     parser = "systemverilog",
-    import_separator = "::",
-    scopes = {
-      package_declaration = true,
-      package_item = true,
-      data_declaration = true,
-      module_declaration = true,
-      module_item = true,
-      module_ansi_header = true,
-      module_nonansi_header = true,
-      parameter_port_list = true,
-      parameter_port_declaration = true,
-      generate_region = true,
-      generate_block = true,
-      conditional_generate_construct = true,
-      if_generate_construct = true,
-      case_generate_construct = true,
-      case_generate_item = true,
-      loop_generate_construct = true,
-      class_declaration = true,
-      class_item = true,
-      interface_class_declaration = true,
-      interface_class_item = true,
-      interface_declaration = true,
-      interface_item = true,
-      interface_ansi_header = true,
-      interface_nonansi_header = true,
-      program_declaration = true,
-      program_ansi_header = true,
-      program_nonansi_header = true,
-      bind_directive = true,
-      dpi_import_export = true,
-      dpi_function_proto = true,
-      dpi_task_proto = true,
-      extern_tf_declaration = true,
-    },
-    query = [[
-      (include_compiler_directive (quoted_string (quoted_string_item) @path)) @import
-      (include_compiler_directive (system_lib_string) @path) @import
-      (package_import_declaration (package_import_item) @path) @import
-
-      (text_macro_definition (text_macro_name (simple_identifier) @name)) @definition.macro
-
-      (package_declaration name: (simple_identifier) @name) @definition.module
-      (module_declaration (module_ansi_header name: (simple_identifier) @name)) @definition.module
-      (module_declaration (module_nonansi_header name: (simple_identifier) @name)) @definition.module
-      (program_declaration (program_ansi_header name: (simple_identifier) @name)) @definition.module
-      (program_declaration (program_nonansi_header name: (simple_identifier) @name)) @definition.module
-
-      (interface_declaration (interface_ansi_header name: (simple_identifier) @name)) @definition.trait
-      (interface_declaration (interface_nonansi_header name: (simple_identifier) @name)) @definition.trait
-      (interface_class_declaration name: (simple_identifier) @name) @definition.trait
-      (modport_declaration (modport_item (simple_identifier) @name)) @definition.field
-      (clocking_declaration name: (simple_identifier) @name) @definition.field
-
-      (class_declaration name: (simple_identifier) @name (class_type) @context.short) @definition.class
-      (class_declaration name: (simple_identifier) @name) @definition.class
-      (class_item (class_method (function_declaration (function_body_declaration name: (simple_identifier) @name)))) @definition.method
-      (class_item (class_method (task_declaration (task_body_declaration name: (simple_identifier) @name)))) @definition.method
-      ((class_item (class_method (class_constructor_declaration))) @definition.method (#set! prefix "new"))
-      ((class_item (class_method (class_constructor_prototype))) @definition.method (#set! prefix "new"))
-      (class_item (class_method (function_prototype name: (simple_identifier) @name))) @definition.method
-      (class_item (class_method (task_prototype name: (simple_identifier) @name))) @definition.method
-      (class_item (class_property (data_declaration (type_declaration type_name: (simple_identifier) @name)))) @definition.type
-      (class_item (class_property (data_declaration (list_of_variable_decl_assignments (variable_decl_assignment name: (simple_identifier) @name))))) @definition.field
-      (class_item (constraint_declaration (simple_identifier) @name)) @definition.field
-      (class_item (covergroup_declaration name: (simple_identifier) @name)) @definition.field
-
-      (type_declaration type_name: (simple_identifier) @name) @definition.type
-      (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name))) @definition.type
-      (local_parameter_declaration (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name)))) @definition.type
-      (parameter_declaration (type_parameter_declaration (list_of_type_assignments (type_assignment (simple_identifier) @name)))) @definition.type
-      (covergroup_declaration name: (simple_identifier) @name) @definition.type
-
-      (local_parameter_declaration (list_of_param_assignments (param_assignment (simple_identifier) @name))) @definition.constant
-      (parameter_declaration (list_of_param_assignments (param_assignment (simple_identifier) @name))) @definition.constant
-      (parameter_port_list (list_of_param_assignments (param_assignment (simple_identifier) @name))) @definition.constant
-      (parameter_port_declaration (list_of_param_assignments (param_assignment (simple_identifier) @name))) @definition.constant
-
-      (module_instantiation instance_type: (simple_identifier) @context (hierarchical_instance (name_of_instance (simple_identifier) @name))) @definition.impl
-
-      ((class_constructor_declaration (class_scope) @context) @definition.function (#set! suffix "new"))
-      (function_declaration (function_body_declaration (class_scope) @context name: (simple_identifier) @name)) @definition.function
-      (function_declaration (function_body_declaration name: (simple_identifier) @name)) @definition.function
-      (task_declaration (task_body_declaration (class_scope) @context name: (simple_identifier) @name)) @definition.function
-      (task_declaration (task_body_declaration name: (simple_identifier) @name)) @definition.function
-      (function_prototype name: (simple_identifier) @name) @definition.function
-      (task_prototype name: (simple_identifier) @name) @definition.function
-      (property_declaration name: (simple_identifier) @name) @definition.function
-      (sequence_declaration name: (simple_identifier) @name) @definition.function
-    ]],
+    extract = extract,
   }
 end
